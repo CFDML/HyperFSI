@@ -101,7 +101,8 @@ function calc_stable_timestep_m(dh::Peridynamics.ThreadsBodyDataHandler, safety_
             dtsum = 0.0
             for bond_id in Peridynamics.each_bond_idx(chunk.system, point_id)
                 bond = chunk.system.bonds[bond_id]
-                dtsum += chunk.system.volume[bond.neighbor] * pp.bc * fac[bond_id] / bond.length
+                bc = get_bc(chunk.paramsetup, point_id, bond.neighbor)
+                dtsum += chunk.system.volume[bond.neighbor] * bc * fac[bond_id] / bond.length
             end
             dtsum > 0.0 && (dtmin = min(dtmin, sqrt(2 * pp.rho / dtsum)))
         end
@@ -156,33 +157,74 @@ function solve_thermomech_struct!(dh::Peridynamics.AbstractDataHandler, job::Job
     return dh
 end
 
+# Apply only kinematic data here. T and the heat sources still belong to t.
+function _apply_velocity_bcs!(c, time)
+    for bc in c.sdbcs
+        bc.field === :velocity_half && Peridynamics.apply_bc!(c.storage, c.psets, bc, time)
+    end
+    for bc in c.pdsdbcs
+        bc.field === :velocity_half && Peridynamics.apply_bc!(c.storage, c.psets, bc, c.system.position, time)
+    end
+    for bc in c.databcs
+        bc.field === :velocity_half && Peridynamics.apply_bc!(c.storage, c.psets, bc, c.system.chunk_handler.point_ids)
+    end
+    return nothing
+end
+
 function thermomechstep_pd!(dh::Peridynamics.AbstractThreadsBodyDataHandler, options::Peridynamics.AbstractJobOptions,
                           Δt::Float64, n::Int, t_factors::Vector{Vector{Float64}}, m_factors::Vector{Vector{Float64}},
                           conv::Vector{Vector{Int}}, radi::Vector{Vector{Int}})
-    t = n * Δt
+    t = (n - 1) * Δt
+    # Initialize a(0) without overwriting the prescribed initial velocities.
+    if n == 1
+        for c in dh.chunks
+            Peridynamics.apply_boundary_conditions!(c, t)
+        end
+        @threads :static for k in eachindex(dh.chunks)
+            c = dh.chunks[k]
+            Peridynamics.exchange_loc_to_halo!(dh, k, (:position, :temperature))
+            new_calc_force_density!(c, m_factors[k], t, Δt)
+            s = c.storage
+            for i in Peridynamics.each_point_idx(c)
+                ρ = Peridynamics.get_params(c, i).rho
+                Peridynamics._update_acc!(s.acceleration, s.b_int, s.b_ext, ρ, i)
+            end
+        end
+    end
     @threads :static for chunk_id in eachindex(dh.chunks)
         chunk = dh.chunks[chunk_id]
         Peridynamics.apply_boundary_conditions!(chunk, t)
         second_bcs!(chunk, conv[chunk_id], radi[chunk_id])
+        # Use the same constrained half-step velocity for heat feedback and drift.
+        Peridynamics.update_vel_half!(chunk, 0.5 * Δt)
+        _apply_velocity_bcs!(chunk, t + Δt)
     end
-    
     @threads :static for chunk_id in eachindex(dh.chunks)
-        Peridynamics.exchange_loc_to_halo!(dh, chunk_id)
-        cou_calc_pflux!(dh.chunks[chunk_id], t_factors[chunk_id]) 
-        new_calc_force_density!(dh.chunks[chunk_id], m_factors[chunk_id], t, Δt)
+        chunk = dh.chunks[chunk_id]
+        Peridynamics.exchange_loc_to_halo!(dh, chunk_id, (:position, :temperature, :velocity_half))
+        cou_calc_pflux!(chunk, t_factors[chunk_id], chunk.storage.velocity_half)
     end
-
     @threads :static for chunk_id in eachindex(dh.chunks)
         Peridynamics.exchange_halo_to_loc!(dh, chunk_id)
-        chunk = dh.chunks[chunk_id]        
-        update_temperature!(chunk, Δt)
-        Peridynamics.update_acc_and_vel!(chunk, 0.5*Δt)
-        Peridynamics.update_vel_half!(chunk, 0.5*Δt)
-        Peridynamics.update_disp_and_pos!(chunk, Δt)
-        Peridynamics.apply_boundary_conditions!(chunk, t)
-        Peridynamics.export_results(dh, options, chunk_id, n, t)
     end
-
+    @threads :static for chunk_id in eachindex(dh.chunks)
+        chunk = dh.chunks[chunk_id]
+        update_temperature!(chunk, Δt)
+        Peridynamics.apply_boundary_conditions!(chunk, t + Δt)
+        Peridynamics.update_disp_and_pos!(chunk, Δt)
+    end
+    @threads :static for chunk_id in eachindex(dh.chunks)
+        Peridynamics.exchange_loc_to_halo!(dh, chunk_id, (:position, :temperature))
+        new_calc_force_density!(dh.chunks[chunk_id], m_factors[chunk_id], t + Δt, Δt)
+    end
+    @threads :static for chunk_id in eachindex(dh.chunks)
+        Peridynamics.exchange_halo_to_loc!(dh, chunk_id)
+    end
+    @threads :static for chunk_id in eachindex(dh.chunks)
+        chunk = dh.chunks[chunk_id]
+        Peridynamics.update_acc_and_vel!(chunk, 0.5 * Δt)
+        Peridynamics.export_results(dh, options, chunk_id, n, t + Δt)
+    end
     return nothing
 end
 

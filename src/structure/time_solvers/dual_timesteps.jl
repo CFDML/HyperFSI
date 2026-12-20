@@ -73,9 +73,9 @@ end
 
 function Peridynamics.init_time_solver!(vv::Dualstep, dh::Peridynamics.AbstractDataHandler,
                                         t_factors::Vector{Vector{Float64}})
-    if vv.Δt < 0
-        vv.Δt = calc_stable_timestep_th(dh, vv.safety_factor, t_factors)
-    end
+    limit = calc_stable_timestep_th(dh, vv.safety_factor, t_factors)
+    isfinite(limit) && limit > 0 || error("invalid thermal stable time step!")
+    vv.Δt = vv.Δt < 0 ? limit : min(vv.Δt, limit)
     if vv.end_time < 0
         vv.end_time = vv.n_steps * vv.Δt
     elseif vv.n_steps < 0
@@ -148,110 +148,128 @@ function thermomech_dualstep_pd!(dh::Peridynamics.AbstractThreadsBodyDataHandler
                         conv::Vector{Vector{Int}}, radi::Vector{Vector{Int}}, vv::Dualstep; t::Float64=n * Δt,
                         previous_positions=nothing)
     aΔt = 1.0
+    cn1s = Vector{Float64}(undef, length(dh.chunks))
+    cn2s = similar(cn1s)
+    fixed = [Int[] for _ in dh.chunks]
 
     @threads :static for chunk_id in eachindex(dh.chunks)
         chunk = dh.chunks[chunk_id]
+        n == 1 && fill!(chunk.storage.velocity, 0.0)
         Peridynamics.apply_boundary_conditions!(chunk, t)
         second_bcs!(chunk, conv[chunk_id], radi[chunk_id])
     end
 
     @threads :static for chunk_id in eachindex(dh.chunks)
         Peridynamics.exchange_loc_to_halo!(dh, chunk_id)
-        cou_calc_pflux!(dh.chunks[chunk_id], t_factors[chunk_id]) 
+        cou_calc_pflux!(dh.chunks[chunk_id], t_factors[chunk_id])
     end
 
     @threads :static for chunk_id in eachindex(dh.chunks)
         Peridynamics.exchange_halo_to_loc!(dh, chunk_id)
-        chunk = dh.chunks[chunk_id]        
+        chunk = dh.chunks[chunk_id]
         update_temperature!(chunk, Δt)
-        if !isnothing(previous_positions)
-            # Start each quasi-static equilibrium solve at rest in ADR pseudo-time.
-            fill!(chunk.storage.velocity_half, 0.0)
-            fill!(chunk.storage.velocity_half_old, 0.0)
+        # Detect prescribed DOFs once. A non-finite BC leaves that component free.
+        s = chunk.storage
+        copyto!(s.velocity_half_old, s.displacement)
+        fill!(s.displacement, NaN)
+        fill!(s.velocity_half, NaN)
+        Peridynamics.apply_boundary_conditions!(chunk, t)
+        for i in eachindex(s.displacement)
+            u, v = s.displacement[i], s.velocity_half[i]
+            (isfinite(u) || isfinite(v)) && push!(fixed[chunk_id], i)
+            if !isfinite(u)
+                s.displacement[i] = s.velocity_half_old[i] + (isfinite(v) ? Δt * v : 0.0)
+            end
+            s.position[i] = chunk.system.position[i] + s.displacement[i]
         end
+        fill!(s.velocity_half, 0.0)
+        fill!(s.velocity_half_old, 0.0)
     end
 
+    small_steps = 0
     converged = false
-    for adrn in 1:vv.ADRn_steps     
+    for adrn in 1:vv.ADRn_steps
         @threads :static for chunk_id in eachindex(dh.chunks)
             chunk = dh.chunks[chunk_id]
-            Peridynamics.apply_boundary_conditions!(chunk, t)
-            Peridynamics.update_disp_and_pos!(chunk, aΔt)
+            adrn == 1 && Peridynamics.exchange_loc_to_halo!(dh, chunk_id, :temperature)
+            Peridynamics.exchange_loc_to_halo!(dh, chunk_id, :position)
+            new_calc_force_density!(chunk, m_factors[chunk_id], t, aΔt; update_damage=false)
         end
-        
-        error = cal_error(dh.chunks)
-        new_calc_force_density!(dh, m_factors, t, aΔt)
+        cn = adrn == 1 ? 0.0 : calc_dualstep_damping(dh.chunks, aΔt, cn1s, cn2s)
 
         @threads :static for chunk_id in eachindex(dh.chunks)
             chunk = dh.chunks[chunk_id]
-            cn = Peridynamics.calc_damping(chunk, aΔt)
-            if adrn == 1 #&& n == 1
+            if adrn == 1
                 Peridynamics.relaxation_first_step!(chunk, aΔt)
             else
                 Peridynamics.relaxation_step!(chunk, aΔt, cn)
             end
-        end   
-        
-        if adrn > 1 && error <= vv.ADRerror
-            converged = true
-            println("ADR convergence :)")
-            break
-        elseif adrn == vv.ADRn_steps && !isnothing(previous_positions)
-            @warn "ADR reached its iteration limit" time=t iterations=adrn relative_increment=error
+            for i in fixed[chunk_id]
+                chunk.storage.velocity_half[i] = chunk.storage.velocity_half_old[i] = 0.0
+            end
+            Peridynamics.update_disp_and_pos!(chunk, aΔt)
         end
 
+        v_error = cal_error(dh.chunks, aΔt)
+        small_steps = v_error <= vv.ADRerror ? small_steps + 1 : 0
+        if small_steps == 2
+            converged = true
+            break
+        end
+        if adrn == vv.ADRn_steps
+            isnothing(previous_positions) && error("ADR not converged at thermal step $n after $adrn iterations.")
+            @warn "ADR reached its iteration limit without committing damage" time=t iterations=adrn relative_increment=v_error
+        end
     end
 
     @threads :static for chunk_id in eachindex(dh.chunks)
-        if !isnothing(previous_positions)
-            # The next thermal step uses a physical deformation rate in its
-            # thermoelastic source. ADR velocities belong only to pseudo-time.
-            chunk = dh.chunks[chunk_id]
+        # Commit fracture only at the converged displacement, once per thermal step.
+        chunk = dh.chunks[chunk_id]
+        Peridynamics.exchange_loc_to_halo!(dh, chunk_id, :position)
+        new_calc_force_density!(chunk, m_factors[chunk_id], t, aΔt; update_damage=converged)
+        if isnothing(previous_positions)
+            fill!(chunk.storage.velocity, 0.0)
+        else
+            # StaggeredTM passes the previous physical configuration, not an ADR iterate.
             for (i, point) in enumerate(chunk.system.chunk_handler.loc_points), d in 1:3
                 chunk.storage.velocity[d, i] =
                     (chunk.storage.position[d, i] - previous_positions[d, point]) / Δt
             end
         end
+        fill!(chunk.storage.velocity_half, 0.0)
+        fill!(chunk.storage.velocity_half_old, 0.0)
         Peridynamics.export_results(dh, options, chunk_id, n, t)
     end
 
     return isnothing(previous_positions) ? nothing : converged
 end
 
-function cal_error(chunks) #::Vector{Peridynamics.BodyChunk{}}
-    errorv = 0.0
-    erroru = 0.0
-    #
-    for i in eachindex(chunks)
-        for j in eachindex(chunks[i].system.chunk_handler.loc_points)
-            # all three components (a leading `+` on a new line would start a new statement)
-            errorv += abs(chunks[i].storage.velocity_half[1,j]) +
-                      abs(chunks[i].storage.velocity_half[2,j]) +
-                      abs(chunks[i].storage.velocity_half[3,j])
+function cal_error(chunks, aΔt=1.0)
+    du2 = sum(c -> sum(abs2, c.storage.velocity_half), chunks)
+    u2 = sum(c -> sum(abs2, c.storage.displacement), chunks)
+    iszero(u2) && return iszero(du2) ? 0.0 : Inf
+    return aΔt * sqrt(du2 / u2)
+end
 
-            erroru += abs(chunks[i].storage.displacement[1,j]) +
-                      abs(chunks[i].storage.displacement[2,j]) +
-                      abs(chunks[i].storage.displacement[3,j])
+# Peridynamics 0.4.2 returns a clipped damping coefficient per chunk.
+# Sum the raw Rayleigh quotient terms before taking the square root and clipping.
+function calc_dualstep_damping(chunks, Δt, cn1s, cn2s)
+    @threads :static for k in eachindex(chunks)
+        s = chunks[k].storage
+        num = den = 0.0
+        for i in eachindex(s.displacement)
+            u2 = s.displacement[i]^2
+            v = s.velocity_half_old[i]
+            if !iszero(v)
+                num -= u2 * (s.b_int[i] - s.b_int_old[i]) / (Δt * s.density_matrix[i] * v)
+            end
+            den += u2
         end
+        cn1s[k], cn2s[k] = num, den
     end
-    if erroru ≈ 0.0
-        error = iszero(errorv) ? 0.0 : 1.0
-    else
-        error = errorv/erroru
-    end
-    #
-    #=
-    for i in eachindex(chunks)
-        for j in eachindex(chunks[i].system.chunk_handler.loc_points)
-            errorv += (chunks[i].storage.velocity_half[1,j])^2 
-            + (chunks[i].storage.velocity_half[2,j])^2
-            + (chunks[i].storage.velocity_half[3,j])^2
-        end
-    end
-
-    error = sqrt(errorv / chunks[end].system.chunk_handler.loc_points[end])
-    =#
-    return error
+    total = sum(cn2s)
+    cn = iszero(total) ? 0.0 : 2 * sqrt(max(0.0, sum(cn1s) / total))
+    return cn > 2.0 ? 1.9 : cn
 end
 
 function Peridynamics.req_point_data_fields_timesolver(::Type{Dualstep})

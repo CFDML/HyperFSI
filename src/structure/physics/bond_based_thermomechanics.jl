@@ -112,6 +112,9 @@ end
 end
 
 
+# Only the explicit thermal feedback needs the neighbouring half-step velocity.
+Peridynamics.@halo_fields BBTMStorage :velocity_half
+
 function Peridynamics.init_field_solver(::Thermomechstep, system::Peridynamics.AbstractSystem, ::Val{:position})
     return copy(system.position)
 end
@@ -125,7 +128,7 @@ function Peridynamics.init_field_solver(::Thermomechstep, system::Peridynamics.A
 end
 
 function Peridynamics.init_field_solver(::Thermomechstep, system::Peridynamics.AbstractSystem, ::Val{:velocity_half})
-    return zeros(3, Peridynamics.get_n_loc_points(system))
+    return zeros(3, size(system.position, 2))
 end
 
 function Peridynamics.init_field_solver(::Thermomechstep, system::Peridynamics.AbstractSystem, ::Val{:acceleration})
@@ -172,23 +175,23 @@ function new_calc_force_density!(dh::Peridynamics.ThreadsBodyDataHandler, m_fact
     return nothing
 end
 
-function new_calc_force_density!(chunk::Peridynamics.AbstractBodyChunk{<:Peridynamics.AbstractBondSystem}, mbd_m::Vector{Float64}, t, Δt)
+function new_calc_force_density!(chunk::Peridynamics.AbstractBodyChunk{<:Peridynamics.AbstractBondSystem}, mbd_m::Vector{Float64}, t, Δt; update_damage=true)
     (; system, mat, paramsetup, storage) = chunk
     (; dmgmodel) = mat
     storage.b_int .= 0
-    storage.n_active_bonds .= 0
+    update_damage && fill!(storage.n_active_bonds, 0)
     for point_id in Peridynamics.each_point_idx(chunk)
-        cou_calc_failure!(storage, system, mat, dmgmodel, paramsetup, point_id)
-        Peridynamics.calc_damage!(storage, system, mat, dmgmodel, paramsetup, point_id)
+        cou_calc_failure!(storage, system, mat, dmgmodel, paramsetup, point_id, update_damage)
+        update_damage && Peridynamics.calc_damage!(storage, system, mat, dmgmodel, paramsetup, point_id)
         new_force_density_point!(storage, system, mat, paramsetup, point_id, mbd_m)
     end
     Peridynamics.nancheck(chunk, t, Δt)
     return nothing
 end
 
-function cou_calc_failure!(storage::BBTMStorage, system::Peridynamics.BondSystem,
+@inline function cou_calc_failure!(storage::BBTMStorage, system::Peridynamics.BondSystem,
                        ::BBTMMaterial, ::Peridynamics.CriticalStretch,
-                       paramsetup::BBTMPointParameters, i)
+                       paramsetup::BBTMPointParameters, i, update_damage=true)
     (; εc, aph) = Peridynamics.get_params(paramsetup, i)
     (; position, n_active_bonds, bond_active, bond_stretch) = storage
     (; bonds) = system
@@ -199,6 +202,7 @@ function cou_calc_failure!(storage::BBTMStorage, system::Peridynamics.BondSystem
         l = norm(Δxij)
         ε = (l - L) / L - 0.5 * (storage.temperature[1, j] + storage.temperature[1, i]) * aph
         bond_stretch[bond_id] = ε / l # note that this is  ε / l!
+        update_damage || continue
         if ε > εc && bond.fail_permit
             bond_active[bond_id] = false
         end
@@ -207,9 +211,9 @@ function cou_calc_failure!(storage::BBTMStorage, system::Peridynamics.BondSystem
     return nothing
 end
 
-function cou_calc_failure!(storage::BBTMStorage, system::Peridynamics.BondSystem,
+@inline function cou_calc_failure!(storage::BBTMStorage, system::Peridynamics.BondSystem,
                        ::BBTMMaterial, ::Peridynamics.CriticalStretch,
-                       paramhandler::Peridynamics.ParameterHandler, i)
+                       paramhandler::Peridynamics.ParameterHandler, i, update_damage=true)
     params_i = Peridynamics.get_params(paramhandler, i)
     (; position, n_active_bonds, bond_active, bond_stretch) = storage
     (; bonds) = system
@@ -221,6 +225,7 @@ function cou_calc_failure!(storage::BBTMStorage, system::Peridynamics.BondSystem
         l = norm(Δxij)
         ε = (l - L) / L - 0.5 * (storage.temperature[1, j] + storage.temperature[1, i]) * (params_i.aph + params_j.aph) / 2
         bond_stretch[bond_id] = ε / l # note that this is  ε / l!
+        update_damage || continue
         εcm = min(params_i.εc, params_j.εc)^2 / max(params_i.εc, params_j.εc)
         if ε > εcm && bond.fail_permit
             bond_active[bond_id] = false
@@ -264,17 +269,19 @@ function new_force_density_point!(storage::BBTMStorage, system::Peridynamics.Bon
     return nothing
 end
 
-function cou_calc_pflux!(chunk::Peridynamics.AbstractBodyChunk, mbd_t::Vector{Float64})
+function cou_calc_pflux!(chunk::Peridynamics.AbstractBodyChunk, mbd_t::Vector{Float64},
+                         velocity=chunk.storage.velocity)
     (; system, mat, paramsetup, storage) = chunk
     storage.pflux .= 0.0
     for point_id in eachindex(chunk.system.chunk_handler.loc_points)
-        cou_pflux_point!(storage, system, mat, paramsetup, point_id, mbd_t)
+        cou_pflux_point!(storage, system, mat, paramsetup, point_id, mbd_t, velocity)
     end
     return nothing
 end
 
 function cou_pflux_point!(storage::BBTMStorage, system::Peridynamics.BondSystem, 
-    ::BBTMMaterial, param::BBTMPointParameters, i::Int, mbd_t::Vector{Float64}) 
+    ::BBTMMaterial, param::BBTMPointParameters, i::Int, mbd_t::Vector{Float64},
+    velocity=storage.velocity)
 
     for bond_id in system.bond_ids[i]
         bond = system.bonds[bond_id]
@@ -285,9 +292,9 @@ function cou_pflux_point!(storage::BBTMStorage, system::Peridynamics.BondSystem,
         Δxijx = storage.position[1, j] - storage.position[1, i]
         Δxijy = storage.position[2, j] - storage.position[2, i]
         Δxijz = storage.position[3, j] - storage.position[3, i]
-        Δvijx = storage.velocity[1, j] - storage.velocity[1, i]
-        Δvijy = storage.velocity[2, j] - storage.velocity[2, i]
-        Δvijz = storage.velocity[3, j] - storage.velocity[3, i]
+        Δvijx = velocity[1, j] - velocity[1, i]
+        Δvijy = velocity[2, j] - velocity[2, i]
+        Δvijz = velocity[3, j] - velocity[3, i]
 
         l = sqrt(Δxijx * Δxijx + Δxijy * Δxijy + Δxijz * Δxijz)
         ev = (Δxijx * Δvijx + Δxijy * Δvijy + Δxijz * Δvijz) / l
@@ -299,7 +306,8 @@ function cou_pflux_point!(storage::BBTMStorage, system::Peridynamics.BondSystem,
 end
 
 function cou_pflux_point!(storage::BBTMStorage, system::Peridynamics.BondSystem, 
-    ::BBTMMaterial, paramhandler::Peridynamics.ParameterHandler, i::Int, mbd_t::Vector{Float64}) 
+    ::BBTMMaterial, paramhandler::Peridynamics.ParameterHandler, i::Int, mbd_t::Vector{Float64},
+    velocity=storage.velocity)
 
     params_i = Peridynamics.get_params(paramhandler, i)
     for bond_id in system.bond_ids[i]
@@ -311,9 +319,9 @@ function cou_pflux_point!(storage::BBTMStorage, system::Peridynamics.BondSystem,
         Δxijx = storage.position[1, j] - storage.position[1, i]
         Δxijy = storage.position[2, j] - storage.position[2, i]
         Δxijz = storage.position[3, j] - storage.position[3, i]
-        Δvijx = storage.velocity[1, j] - storage.velocity[1, i]
-        Δvijy = storage.velocity[2, j] - storage.velocity[2, i]
-        Δvijz = storage.velocity[3, j] - storage.velocity[3, i]
+        Δvijx = velocity[1, j] - velocity[1, i]
+        Δvijy = velocity[2, j] - velocity[2, i]
+        Δvijz = velocity[3, j] - velocity[3, i]
 
         l = sqrt(Δxijx * Δxijx + Δxijy * Δxijy + Δxijz * Δxijz)
         ev = (Δxijx * Δvijx + Δxijy * Δvijy + Δxijz * Δvijz) / l

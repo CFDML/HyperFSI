@@ -24,6 +24,13 @@
         body = Body(mat, geo.pos, h * geo.area)
         material!(body; horizon=4h, E=2.0e9, rho=1e3, epsilon_c=1e-2, kc=11400.0, aph=1.0e-6, cv=1.0,
                   rft=294.0, h=25.0, hσ=5.73e-8, hϵ=0.9, tem∞=0.0, thick=h)
+        # Quasi-static pressure loading needs support for the net force and moment.
+        if s_solver isa Dualstep
+            point_set!(p -> p[1] < -0.2, body, :support)
+            for dim in 1:2
+                velocity_bc!(t -> 0.0, body, :support, dim)
+            end
+        end
         temperature_ic!(body, :all_points, 50.0)              # wall hotter than the gas -> heat flux
         bcst = Bcstruct(geo.pos)
         hsource_databc!(body, bcst.hsource, :all_points)
@@ -49,7 +56,7 @@ end
 end
 
 @testitem "FSI_submit coupled modes TM and DTM" setup=[FSICase] begin
-    for (mode, solver) in (("TM", Thermomechstep(steps=2)), ("DTM", Dualstep(steps=2, ADRsteps=50)))
+    for (mode, solver) in (("TM", Thermomechstep(steps=2)), ("DTM", Dualstep(steps=2, ADRsteps=2000)))
         mktempdir() do dir
             job, bcst, geo = FSICase.setup(BBTMMaterial(), solver; dir)
             dh = FSI_submit(job, bcst, geo, mode; ref=FSICase.REF, quiet=true)
@@ -76,10 +83,6 @@ end
             output = []
             fields = [:cur_t, :Δt, :fluid_steps, :temperature, :hsource_bc, :pd_out]
             if mode == "StaggeredTM"
-                point_set!(p -> p[1] < -0.2, job.spatial_setup, :support)
-                for dim in 1:2
-                    velocity_bc!(t -> 0.0, job.spatial_setup, :support, dim)
-                end
                 push!(fields, :adr_converged)
             end
             dh = FSI_submit(job, bcst, geo, mode; ref=FSICase.REF, quiet=true,

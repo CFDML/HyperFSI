@@ -127,19 +127,22 @@ function calc_timestep_th(b::Peridynamics.AbstractBodyChunk, fac = nothing)
     Δt = fill(Inf, length(Peridynamics.each_point_idx(b.system.chunk_handler)))
     for point_id in Peridynamics.each_point_idx(b.system.chunk_handler)
         pp = Peridynamics.get_params(b, point_id)
-        Δt[point_id] = calc_timestep_point_th(b.system, pp, point_id, fac)
+        Δt[point_id] = calc_timestep_point_th(b.system, pp, point_id, fac, b.paramsetup)
     end
     return minimum(Δt)
 end
 
 # stable time step of thermal calculation (forward Euler: ρ c_v / Σ_j k_p f_ij V_j / ξ)
 function calc_timestep_point_th(bd::Peridynamics.BondSystem, params::Peridynamics.AbstractPointParameters,
-                                point_id::Int, fac = nothing)
+                                point_id::Int, fac = nothing, paramsetup=params)
     dtsum = 0.0
     for bond_id in Peridynamics.each_bond_idx(bd, point_id)
         bond = bd.bonds[bond_id]
         f = isnothing(fac) ? 1.0 : fac[bond_id]
-        dtsum += bd.volume[bond.neighbor] * params.kp * f / bond.length
+        # Match the arithmetic pair conductivity used in the heat-flux kernels.
+        kp = paramsetup isa Peridynamics.ParameterHandler ?
+             0.5 * (params.kp + Peridynamics.get_params(paramsetup, bond.neighbor).kp) : params.kp
+        dtsum += bd.volume[bond.neighbor] * kp * f / bond.length
     end
     dtsum <= 0.0 && return Inf
     return  params.rho * params.cv / dtsum
